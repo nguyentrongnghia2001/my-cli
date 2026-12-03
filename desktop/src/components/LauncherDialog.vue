@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from "vue";
 import { detectProfiles, pickWorkspaceDirectory } from "../lib/tauri";
+import { parseCommandArgs } from "../lib/commandArgs";
 import type { LaunchProfileKind, LaunchRequest, ProfileDetection } from "../types/desktop";
 
 const props = defineProps<{
@@ -149,9 +150,7 @@ function handleLaunch() {
       return;
     }
 
-    const args = customArgs.value.trim()
-      ? customArgs.value.trim().split(/\s+/).filter(Boolean)
-      : [];
+    const args = parseCommandArgs(customArgs.value.trim());
 
     const title = rawCmd.split(/[/\\]/).pop() || `Custom ${paneNumber}`;
 

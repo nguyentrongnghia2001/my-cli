@@ -1,5 +1,6 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::AppHandle;
 
@@ -7,13 +8,15 @@ use crate::error::{DesktopError, Result};
 use crate::launcher::LaunchRequest;
 use crate::pty_process::PtyProcess;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PtyManager {
     processes: Arc<Mutex<HashMap<String, Arc<PtyProcess>>>>,
+    exit_confirmed: Arc<AtomicBool>,
 }
 
 fn normalize_workspace(p: &str) -> String {
-    p.trim_start_matches(r"\\?\")
+    p.trim()
+        .trim_start_matches(r"\\?\")
         .replace('/', "\\")
         .trim_end_matches('\\')
         .to_lowercase()
@@ -23,7 +26,22 @@ impl PtyManager {
     pub fn new() -> Self {
         Self {
             processes: Arc::new(Mutex::new(HashMap::new())),
+            exit_confirmed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn confirm_exit(&self) {
+        self.exit_confirmed.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_exit_confirmed(&self) -> bool {
+        self.exit_confirmed.load(Ordering::SeqCst)
+    }
+
+    pub fn running_count(&self) -> usize {
+        let mut map = self.processes.lock();
+        map.retain(|_, proc| proc.is_alive());
+        map.len()
     }
 
     pub fn create_pane(
@@ -36,6 +54,12 @@ impl PtyManager {
         cols: u16,
         rows: u16,
     ) -> Result<()> {
+        if self.is_exit_confirmed() {
+            return Err(DesktopError::InvalidLaunch(
+                "Ứng dụng đang thoát, không thể tạo terminal mới.".to_string(),
+            ));
+        }
+
         let old_proc = {
             let mut map = self.processes.lock();
 
@@ -74,7 +98,7 @@ impl PtyManager {
         };
 
         if let Some(old) = old_proc {
-            let _ = old.terminate(300);
+            old.terminate(800)?;
         }
 
         let process = Arc::new(PtyProcess::spawn(
@@ -138,8 +162,8 @@ impl PtyManager {
         };
 
         if let Some(proc) = proc {
-            // Terminate outside the registry lock to keep lock narrow!
-            let _ = proc.terminate(800);
+            // Terminate outside the registry lock to keep lock narrow
+            proc.terminate(800)?;
         }
         Ok(())
     }
@@ -150,8 +174,42 @@ impl PtyManager {
             map.drain().map(|(_, p)| p).collect()
         };
 
-        for proc in procs {
-            let _ = proc.terminate(500);
+        if procs.is_empty() {
+            return;
         }
+
+        std::thread::scope(|s| {
+            for proc in &procs {
+                s.spawn(move || {
+                    let _ = proc.terminate(800);
+                });
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_workspace_variants() {
+        assert_eq!(
+            normalize_workspace(r"\\?\C:\Projects\MyApp\"),
+            normalize_workspace("c:/projects/myapp")
+        );
+        assert_ne!(
+            normalize_workspace(r"C:\Projects\App1"),
+            normalize_workspace(r"C:\Projects\App2")
+        );
+    }
+
+    #[test]
+    fn test_exit_confirmation_flag() {
+        let manager = PtyManager::new();
+        assert!(!manager.is_exit_confirmed());
+        assert_eq!(manager.running_count(), 0);
+        manager.confirm_exit();
+        assert!(manager.is_exit_confirmed());
     }
 }

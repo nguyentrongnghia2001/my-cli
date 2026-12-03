@@ -11,9 +11,9 @@ const props = defineProps<{
 
 const {
   state,
-  updatePaneStatus,
   updatePaneActivity,
   updatePaneDetectedKind,
+  updatePaneDimensions,
   updatePaneExitCode,
   updatePaneError,
   restartPane,
@@ -48,12 +48,11 @@ function initializeTerminal() {
       },
       (kind) => {
         updatePaneDetectedKind(props.pane.id, kind);
+      },
+      (cols, rows) => {
+        updatePaneDimensions(props.pane.id, cols, rows);
       }
     );
-
-    // Initial setup completes, mark status running with idle activity
-    updatePaneStatus(props.pane.id, "running");
-    updatePaneActivity(props.pane.id, "idle");
   }
 }
 
@@ -91,6 +90,16 @@ watch(isFocused, (focused) => {
     terminalInstance.focus();
   }
 });
+
+// Sync measured terminal dimensions to backend PTY once the process is running
+watch(
+  () => props.pane.status,
+  (status) => {
+    if (status === "running" && terminalInstance) {
+      terminalInstance.syncSize();
+    }
+  }
+);
 
 function handlePaneClick() {
   setFocusedPane(props.pane.id);

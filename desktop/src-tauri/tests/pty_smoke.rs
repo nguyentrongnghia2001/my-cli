@@ -1,11 +1,13 @@
-//! Real-PTY smoke test that bypasses Tauri.
+//! Real-PTY smoke tests that bypass Tauri.
 //!
 //! `PtyProcess` needs an `AppHandle` to emit events, so it cannot be exercised
-//! from a plain integration test. This test drives `portable-pty` through the
-//! same `build_pty_command` path the application uses, proving that a shell
-//! spawns in the workspace cwd, echoes input, and dies on close.
+//! from a plain integration test. These tests drive `portable-pty` through the
+//! same `build_pty_command` path the application uses, proving that shells and
+//! Windows `.cmd` scripts with spaces spawn in the workspace cwd, echo input,
+//! preserve arguments, and die cleanly on close.
 
 use portable_pty::{native_pty_system, PtySize};
+use std::fs;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,7 @@ fn shell_request() -> LaunchRequest {
         display_name: "Shell".to_string(),
         command: None,
         args: None,
+        cwd: None,
     }
 }
 
@@ -96,16 +99,54 @@ fn shell_pty_spawns_echoes_input_and_dies_on_kill() {
         .expect("resize failed");
 
     child.kill().expect("kill failed");
-    let status = child.wait().expect("wait failed");
-    assert!(
-        !status.success() || status.exit_code() != 0 || true,
-        "wait must return once the child is dead"
-    );
+    let _status = child.wait().expect("wait failed");
 
     // The process must actually be gone, not merely marked closed.
     assert!(
         child.try_wait().expect("try_wait failed").is_some(),
         "child process should be reaped after kill"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn cmd_script_with_spaces_in_path_and_args_executes_cleanly() {
+    let base_dir = std::env::temp_dir().join(format!("wsedit space dir {}", std::process::id()));
+    fs::create_dir_all(&base_dir).expect("create temp dir with spaces");
+    let script_path = base_dir.join("run test.cmd");
+    fs::write(&script_path, "@echo off\r\necho ARG1=%~1\r\n").expect("write batch script");
+
+    let req = LaunchRequest {
+        kind: LaunchKind::Custom,
+        display_name: "Batch Test".to_string(),
+        command: Some(script_path.to_string_lossy().to_string()),
+        args: Some(vec!["hello space world".to_string()]),
+        cwd: None,
+    };
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("openpty failed");
+
+    let cmd = build_pty_command(&req, base_dir.to_str().unwrap()).expect("build_pty_command failed");
+    let mut child = pair.slave.spawn_command(cmd).expect("spawn failed");
+    let mut reader = pair.master.try_clone_reader().expect("try_clone_reader failed");
+    drop(pair.master);
+
+    let (found, output) = read_until(&mut reader, "ARG1=hello space world", Duration::from_secs(10));
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&base_dir);
+
+    assert!(
+        found,
+        "expected .cmd script to preserve argument with spaces; got:\n{}",
+        output
     );
 }
 

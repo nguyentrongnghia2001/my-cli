@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from "vue";
 import { useWorkspace } from "../composables/useWorkspace";
-import type { LaunchRequest, WorkspaceSession } from "../types/desktop";
+import { normalizePath } from "../lib/pathUtils";
+import type { LaunchRequest } from "../types/desktop";
 import PaneGrid from "./PaneGrid.vue";
 import LauncherDialog from "./LauncherDialog.vue";
 import ConfirmModal from "./ConfirmModal.vue";
@@ -37,10 +38,7 @@ interface SessionSummary {
 
 function isSessionActive(root: string): boolean {
   if (!state.activeRoot) return false;
-  return (
-    root.replace(/\\/g, "/").toLowerCase() ===
-    state.activeRoot.replace(/\\/g, "/").toLowerCase()
-  );
+  return normalizePath(root) === normalizePath(state.activeRoot);
 }
 
 function getSessionStatus(session: SessionSummary) {
@@ -164,7 +162,8 @@ function cancelCloseFocusedPane() {
 }
 
 function requestCloseWorkspaceTab(rootPath: string) {
-  const session = state.sessions.find((s) => s.root.toLowerCase() === rootPath.toLowerCase());
+  const norm = normalizePath(rootPath);
+  const session = state.sessions.find((s) => normalizePath(s.root) === norm);
   if (!session) return;
 
   const hasRunningPane = session.panes.some((p) => p.status === "running");

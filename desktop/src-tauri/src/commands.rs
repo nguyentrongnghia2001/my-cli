@@ -4,6 +4,7 @@ use crate::command_detection::{detect_launch_profiles, ProfileDetection};
 use crate::error::Result;
 use crate::launcher::LaunchRequest;
 use crate::pty_manager::PtyManager;
+use crate::state_storage::{load_persisted_state, save_persisted_state, AppStateDto};
 use crate::workspace::{validate_workspace_path, ValidateWorkspaceResult};
 
 #[tauri::command]
@@ -68,8 +69,6 @@ pub fn close_pane(
     manager.close_pane(&pane_id, generation)
 }
 
-use crate::state_storage::{load_persisted_state, save_persisted_state, AppStateDto};
-
 #[tauri::command]
 pub fn load_app_state() -> AppStateDto {
     load_persisted_state()
@@ -86,3 +85,17 @@ pub fn close_all(manager: State<'_, PtyManager>) -> Result<()> {
     Ok(())
 }
 
+#[tauri::command]
+pub async fn exit_application(
+    app_handle: AppHandle,
+    manager: State<'_, PtyManager>,
+) -> Result<()> {
+    manager.confirm_exit();
+    let manager_clone = manager.inner().clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        manager_clone.close_all();
+    })
+    .await;
+    app_handle.exit(0);
+    Ok(())
+}

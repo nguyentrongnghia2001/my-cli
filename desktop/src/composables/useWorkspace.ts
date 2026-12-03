@@ -13,15 +13,18 @@ import {
   createPane,
   closePane,
   closeAllPanes,
+  exitApplication,
   loadAppState,
   saveAppState,
   type AppStateDto,
   type SavedPaneEntry,
 } from "../lib/tauri";
+import { normalizePath } from "../lib/pathUtils";
 import { notifyAgentNeedsApproval, notifyAgentCompleted } from "../lib/notifications";
 
 const RECENT_WORKSPACES_STORAGE_KEY = "wsedit:recent_workspaces";
 const LAST_ACTIVE_WORKSPACE_KEY = "wsedit:last_active_workspace";
+const OPEN_WORKSPACES_STORAGE_KEY = "wsedit:open_workspaces";
 const MAX_RECENT_WORKSPACES = 10;
 
 function formatErrorMessage(err: unknown): string {
@@ -60,14 +63,12 @@ function loadRecentWorkspaces(): RecentWorkspace[] {
   }
 }
 
-function normalizePath(p: string): string {
-  return p.replace(/\\/g, "/").toLowerCase();
-}
-
 const recentWorkspaces = ref<RecentWorkspace[]>(loadRecentWorkspaces());
 let memoryPanesStorage: Record<string, SavedPaneEntry[]> = {};
+let initialSyncDone = false;
+let initialSyncPromise: Promise<AppStateDto | null> | null = null;
 
-async function syncStateFromDisk() {
+async function syncStateFromDisk(): Promise<AppStateDto | null> {
   try {
     const diskState = await loadAppState();
     if (diskState.recentWorkspaces && diskState.recentWorkspaces.length > 0) {
@@ -78,23 +79,32 @@ async function syncStateFromDisk() {
       }));
     }
     if (diskState.workspacePanes) {
-      memoryPanesStorage = {};
       for (const [k, v] of Object.entries(diskState.workspacePanes)) {
-        memoryPanesStorage[normalizePath(k)] = v;
+        const normKey = normalizePath(k);
+        if (!memoryPanesStorage[normKey]) {
+          memoryPanesStorage[normKey] = v;
+        }
       }
     }
+    initialSyncDone = true;
+    return diskState;
   } catch (err) {
     console.warn("Failed to load state from disk:", err);
+    initialSyncDone = true;
+    return null;
   }
 }
 
-// Initial background sync from disk file ~/.wsedit/state.json
-syncStateFromDisk();
+// Initial background sync from disk file ~/.wsedit/state.json (deduplicated)
+initialSyncPromise = syncStateFromDisk();
 
 function persistAllToDisk() {
+  if (!initialSyncDone) return;
+  const openWorkspaces = state.sessions.map((s) => s.root);
   const dto: AppStateDto = {
     version: 1,
     lastActiveWorkspace: state.activeRoot,
+    openWorkspaces,
     recentWorkspaces: recentWorkspaces.value.map((w) => ({
       path: w.path,
       name: w.name,
@@ -105,6 +115,9 @@ function persistAllToDisk() {
   saveAppState(dto).catch((err) => {
     console.warn("Failed to save state to disk:", err);
   });
+  try {
+    localStorage.setItem(OPEN_WORKSPACES_STORAGE_KEY, JSON.stringify(openWorkspaces));
+  } catch {}
 }
 
 function getSavedPanesForWorkspace(wsPath: string): SavedPaneEntry[] {
@@ -189,8 +202,9 @@ function findPaneAndSession(
 
 function recordRecentWorkspace(canonicalPath: string) {
   const name = canonicalPath.split(/[/\\]/).filter(Boolean).pop() || canonicalPath;
+  const normCanonical = normalizePath(canonicalPath);
   const existing = recentWorkspaces.value.filter(
-    (item) => item.path.toLowerCase() !== canonicalPath.toLowerCase()
+    (item) => normalizePath(item.path) !== normCanonical
   );
   const updated: RecentWorkspace[] = [
     {
@@ -209,15 +223,16 @@ function recordRecentWorkspace(canonicalPath: string) {
 }
 
 function removeRecentWorkspace(pathToRemove: string) {
+  const normRemove = normalizePath(pathToRemove);
   const updated = recentWorkspaces.value.filter(
-    (item) => item.path.toLowerCase() !== pathToRemove.toLowerCase()
+    (item) => normalizePath(item.path) !== normRemove
   );
   recentWorkspaces.value = updated;
   try {
     localStorage.setItem(RECENT_WORKSPACES_STORAGE_KEY, JSON.stringify(updated));
-    localStorage.removeItem(`wsedit:panes:${normalizePath(pathToRemove)}`);
+    localStorage.removeItem(`wsedit:panes:${normRemove}`);
   } catch {}
-  delete memoryPanesStorage[normalizePath(pathToRemove)];
+  delete memoryPanesStorage[normRemove];
   persistAllToDisk();
 }
 
@@ -226,6 +241,9 @@ async function addPaneToSession(
   launch: LaunchRequest,
   title: string
 ): Promise<string | null> {
+  if (state.isClosing) {
+    return null;
+  }
   if (session.panes.length >= 4) {
     errorMessage.value = "Mỗi workspace chỉ được mở tối đa 4 terminal pane.";
     return null;
@@ -248,21 +266,20 @@ async function addPaneToSession(
   syncActiveState();
   savePanesForWorkspace(session.root, session.panes);
 
-  // If launch specifies a custom cwd, use it; otherwise use the workspace root
-  const effectiveCwd = launch.cwd || session.root;
-
   try {
     await createPane(
       paneId,
       generation,
-      effectiveCwd,
+      session.root,
       launch,
       newPane.cols,
       newPane.rows
     );
-    newPane.status = "running";
-    newPane.activity = "idle";
-    syncActiveState();
+    if (newPane.status === "starting") {
+      newPane.status = "running";
+      newPane.activity = "idle";
+      syncActiveState();
+    }
     return paneId;
   } catch (err: unknown) {
     const msg = formatErrorMessage(err);
@@ -344,6 +361,92 @@ export function useWorkspace() {
     return await openWorkspacePath(path);
   }
 
+  /**
+   * Restore all previously opened workspace sessions and their configured panes across app restarts.
+   */
+  async function restoreSavedSessions(): Promise<boolean> {
+    const diskState = initialSyncPromise
+      ? await initialSyncPromise
+      : await syncStateFromDisk();
+    initialSyncPromise = null;
+
+    let openList: string[] = [];
+    let targetActive: string | null = null;
+
+    if (diskState?.openWorkspaces && diskState.openWorkspaces.length > 0) {
+      openList = diskState.openWorkspaces;
+    }
+    if (diskState?.lastActiveWorkspace) {
+      targetActive = diskState.lastActiveWorkspace;
+    }
+
+    // Fallback to localStorage if disk had no openWorkspaces
+    if (openList.length === 0) {
+      try {
+        const raw = localStorage.getItem(OPEN_WORKSPACES_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            openList = parsed.filter(
+              (item) => typeof item === "string" && item.trim().length > 0
+            );
+          }
+        }
+      } catch {}
+    }
+
+    // Fallback to last_active_workspace if openList is still empty
+    if (openList.length === 0) {
+      const lastActiveLocal = localStorage.getItem(LAST_ACTIVE_WORKSPACE_KEY);
+      if (lastActiveLocal) {
+        openList = [lastActiveLocal];
+      } else if (targetActive) {
+        openList = [targetActive];
+      }
+    }
+
+    if (!targetActive) {
+      targetActive = localStorage.getItem(LAST_ACTIVE_WORKSPACE_KEY) || openList[0] || null;
+    }
+
+    if (openList.length === 0) {
+      return false;
+    }
+
+    // Deduplicate workspaces by normalized path
+    const seen = new Set<string>();
+    const uniqueWorkspaces: string[] = [];
+    for (const p of openList) {
+      const norm = normalizePath(p);
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        uniqueWorkspaces.push(p);
+      }
+    }
+
+    let anyOpened = false;
+    for (const wsPath of uniqueWorkspaces) {
+      try {
+        const success = await openWorkspacePath(wsPath);
+        if (success) {
+          anyOpened = true;
+        }
+      } catch (e) {
+        console.warn(`Failed to restore workspace session for ${wsPath}:`, e);
+      }
+    }
+
+    // If targetActive is specified and was restored, make sure it is activated
+    if (
+      targetActive &&
+      state.sessions.some((s) => normalizePath(s.root) === normalizePath(targetActive!))
+    ) {
+      await switchWorkspace(targetActive);
+    }
+
+    return anyOpened;
+  }
+
   /** Switch active workspace without closing previous background sessions. */
   async function switchWorkspace(path: string): Promise<boolean> {
     const norm = normalizePath(path);
@@ -370,8 +473,9 @@ export function useWorkspace() {
     const targetRoot = rootToClose || state.activeRoot;
     if (!targetRoot) return;
 
+    const normTarget = normalizePath(targetRoot);
     const sessionIndex = state.sessions.findIndex(
-      (s) => s.root.toLowerCase() === targetRoot.toLowerCase()
+      (s) => normalizePath(s.root) === normTarget
     );
     if (sessionIndex === -1) return;
 
@@ -388,7 +492,7 @@ export function useWorkspace() {
 
     state.sessions.splice(sessionIndex, 1);
 
-    if (state.activeRoot?.toLowerCase() === targetRoot.toLowerCase()) {
+    if (state.activeRoot && normalizePath(state.activeRoot) === normTarget) {
       state.activeRoot = state.sessions[0]?.root || null;
     }
 
@@ -402,7 +506,7 @@ export function useWorkspace() {
     persistAllToDisk();
   }
 
-  /** Close all workspaces and all panes (e.g. on application exit). */
+  /** Close all workspaces and all panes (e.g. user explicitly closes all workspaces). */
   async function closeAllWorkspaces() {
     state.isClosing = true;
     try {
@@ -415,7 +519,20 @@ export function useWorkspace() {
     syncActiveState();
     state.isClosing = false;
     localStorage.removeItem(LAST_ACTIVE_WORKSPACE_KEY);
+    localStorage.removeItem(OPEN_WORKSPACES_STORAGE_KEY);
     persistAllToDisk();
+  }
+
+  /** Persist current workspace sessions, terminate backend PTYs, and exit the application. */
+  async function shutdownForAppExit() {
+    state.isClosing = true;
+    persistAllToDisk();
+    try {
+      await exitApplication();
+    } catch (err) {
+      state.isClosing = false;
+      console.warn("Failed to exit application cleanly:", err);
+    }
   }
 
   /** Add a terminal pane with specific launch request configuration to the active workspace. */
@@ -491,12 +608,13 @@ export function useWorkspace() {
     const root = targetRoot || state.activeRoot;
     if (!root) return;
 
-    if (state.activeRoot?.toLowerCase() !== root.toLowerCase()) {
+    const normRoot = normalizePath(root);
+    if (!state.activeRoot || normalizePath(state.activeRoot) !== normRoot) {
       switchWorkspace(root);
     }
 
     const session = state.sessions.find(
-      (s) => s.root.toLowerCase() === root.toLowerCase()
+      (s) => normalizePath(s.root) === normRoot
     );
     if (!session || session.panes.length === 0) return;
 
@@ -561,6 +679,7 @@ export function useWorkspace() {
   }
 
   async function restartPane(paneId: string) {
+    if (state.isClosing) return;
     const found = findPaneAndSession(paneId);
     if (!found) return;
     const { pane, session } = found;
@@ -578,20 +697,20 @@ export function useWorkspace() {
     pane.errorMessage = undefined;
     syncActiveState();
 
-    const effectiveCwd = pane.launch.cwd || session.root;
-
     try {
       await createPane(
         paneId,
         pane.generation,
-        effectiveCwd,
+        session.root,
         pane.launch,
         pane.cols,
         pane.rows
       );
-      pane.status = "running";
-      pane.activity = "idle";
-      syncActiveState();
+      if (pane.status === "starting") {
+        pane.status = "running";
+        pane.activity = "idle";
+        syncActiveState();
+      }
     } catch (err: unknown) {
       const msg = formatErrorMessage(err);
       updatePaneError(paneId, "SpawnFailed", msg);
@@ -653,11 +772,13 @@ export function useWorkspace() {
     recentWorkspaces: readonly(recentWorkspaces),
     selectAndOpenWorkspace,
     openRecentWorkspace,
+    restoreSavedSessions,
     removeRecentWorkspace,
     switchWorkspace,
     setWorkspaceRoot,
     closeWorkspace,
     closeAllWorkspaces,
+    shutdownForAppExit,
     addPaneWithLaunch,
     addShellPane,
     setFocusedPane,

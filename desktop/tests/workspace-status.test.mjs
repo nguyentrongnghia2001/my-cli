@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { normalizePath } from "../src/lib/pathUtils.ts";
 
 /**
  * Replicates getSessionStatus logic from WorkspaceView.vue
@@ -29,18 +30,6 @@ function getSessionStatus(session) {
     isAllExited: session.panes.length > 0 && exitedCount === session.panes.length,
     totalCount: session.panes.length,
   };
-}
-
-/**
- * Replicates isSessionActive / normalizePath logic from useWorkspace.ts
- */
-function normalizePath(p) {
-  return p
-    .trim()
-    .replace(/^\\\\\?\\/, "")
-    .replace(/\\/g, "/")
-    .replace(/\/+$/, "")
-    .toLowerCase();
 }
 
 function isSessionActive(sessionRoot, activeRoot) {
@@ -78,13 +67,8 @@ function classifyTerminalOutput(rawOutput, submittedPrompt = false) {
 
   // 2. Active agent signals
   const hasActiveAgentSignal =
-    lower.includes("loading") ||
-    lower.includes("thinking") ||
-    lower.includes("generating") ||
-    lower.includes("searching") ||
-    lower.includes("reading") ||
-    lower.includes("analyzing") ||
-    lower.includes("working") ||
+    /\b(thinking|generating|analyzing)\b/i.test(clean) ||
+    /\b(loading|searching|reading|working)\.{2,}/i.test(clean) ||
     /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(rawOutput);
 
   if (hasActiveAgentSignal) {
@@ -249,5 +233,10 @@ describe("Case 4: Terminal Activity & Keystroke Classification", () => {
   it("detects agent approval prompt [y/N]", () => {
     const approvalPrompt = "Allow this command? [y/N]: ";
     assert.equal(classifyTerminalOutput(approvalPrompt, false), "waiting_approval");
+  });
+
+  it("keeps activity idle on git status output containing 'working'", () => {
+    const gitStatus = "On branch main\nnothing to commit, working tree clean";
+    assert.equal(classifyTerminalOutput(gitStatus, false), "idle");
   });
 });

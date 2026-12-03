@@ -1,7 +1,7 @@
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
-import { writePane, resizePane, listenToPaneEvents, type PaneBackendEvent } from "../lib/tauri";
+import { writePane, resizePane, subscribePaneEvents, type PaneBackendEvent } from "../lib/tauri";
 import type { LaunchProfileKind, PaneActivity } from "../types/desktop";
 
 export function usePaneTerminal(
@@ -11,10 +11,12 @@ export function usePaneTerminal(
   onExitCallback?: (code: number) => void,
   onErrorCallback?: (errCode: string, msg: string) => void,
   onActivityCallback?: (activity: PaneActivity) => void,
-  onDetectedKindCallback?: (kind: LaunchProfileKind) => void
+  onDetectedKindCallback?: (kind: LaunchProfileKind) => void,
+  onResizeCallback?: (cols: number, rows: number) => void
 ) {
   const term = new Terminal({
     cursorBlink: true,
+    scrollback: 5000,
     fontFamily: '"JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "Courier New", monospace',
     fontSize: 13.5,
     lineHeight: 1.25,
@@ -58,10 +60,19 @@ export function usePaneTerminal(
     return true;
   });
 
-  // Measure dimensions after mount
-  fitAddon.fit();
+  // Measure dimensions after mount when container is visible
+  if (container.clientWidth > 0 && container.clientHeight > 0) {
+    try {
+      fitAddon.fit();
+    } catch (e) {
+      console.debug("Initial xterm fit skipped:", e);
+    }
+  }
   const cols = term.cols;
   const rows = term.rows;
+  if (cols > 0 && rows > 0) {
+    onResizeCallback?.(cols, rows);
+  }
 
   const encoder = new TextEncoder();
 
@@ -139,13 +150,8 @@ export function usePaneTerminal(
     // 3. Active Agent Execution Signals (Loading..., Thinking..., Spinners)
     // Only trigger executing when the agent is genuinely thinking, loading, or spinning!
     const hasActiveAgentSignal =
-      lower.includes("loading") ||
-      lower.includes("thinking") ||
-      lower.includes("generating") ||
-      lower.includes("searching") ||
-      lower.includes("reading") ||
-      lower.includes("analyzing") ||
-      lower.includes("working") ||
+      /\b(thinking|generating|analyzing)\b/i.test(clean) ||
+      /\b(loading|searching|reading|working)\.{2,}/i.test(clean) ||
       /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(data);
 
     if (hasActiveAgentSignal) {
@@ -198,8 +204,9 @@ export function usePaneTerminal(
     }
   });
 
-  // Send input keys to PTY
-  const inputDisposable = term.onData(async (data) => {
+  // Send input keys to PTY, serialized to preserve ordering under fast typing/paste
+  let writeQueue: Promise<void> = Promise.resolve();
+  const inputDisposable = term.onData((data) => {
     // When user submits Enter or responds to approval:
     // Mark submittedPrompt = true so subsequent response stream is recognized,
     // but DO NOT setActivity("executing") until the agent actually responds!
@@ -211,44 +218,47 @@ export function usePaneTerminal(
       submittedPrompt = true;
     }
     const bytes = Array.from(encoder.encode(data));
-    try {
-      await writePane(paneId, generation, bytes);
-    } catch (e) {
-      console.error("Failed to write to pane PTY:", e);
-    }
+    writeQueue = writeQueue
+      .then(() => writePane(paneId, generation, bytes))
+      .catch((e) => {
+        console.error("Failed to write to pane PTY:", e);
+      });
   });
 
   // Observe and propagate resize
   let resizeTimer: number | null = null;
+  async function syncSize() {
+    if (isDisposed || !container.clientWidth || !container.clientHeight) return;
+    try {
+      fitAddon.fit();
+      const nextCols = term.cols;
+      const nextRows = term.rows;
+      if (nextCols > 0 && nextRows > 0) {
+        onResizeCallback?.(nextCols, nextRows);
+        await resizePane(paneId, generation, nextCols, nextRows);
+      }
+    } catch (e: unknown) {
+      const code = (e as { code?: string } | null)?.code;
+      if (code !== "StaleGeneration") {
+        console.warn("Resize error:", e);
+      }
+    }
+  }
+
   const resizeObserver = new ResizeObserver(() => {
     if (resizeTimer !== null) {
       window.clearTimeout(resizeTimer);
     }
-    resizeTimer = window.setTimeout(async () => {
-      if (!container.clientWidth || !container.clientHeight) return;
-      try {
-        fitAddon.fit();
-        const nextCols = term.cols;
-        const nextRows = term.rows;
-        if (nextCols > 0 && nextRows > 0) {
-          await resizePane(paneId, generation, nextCols, nextRows);
-        }
-      } catch (e) {
-        console.warn("Resize error:", e);
-      }
+    resizeTimer = window.setTimeout(() => {
+      void syncSize();
     }, 100);
   });
   resizeObserver.observe(container);
 
-  // Listen to PTY events
-  let unlistenFn: (() => void) | null = null;
+  // Listen to PTY events synchronously via singleton dispatcher
   let isDisposed = false;
-
-  listenToPaneEvents((event: PaneBackendEvent) => {
+  const unlistenFn = subscribePaneEvents(paneId, generation, (event: PaneBackendEvent) => {
     if (isDisposed) return;
-    if (event.paneId !== paneId || event.generation !== generation) {
-      return;
-    }
 
     if (event.type === "output" && event.data !== undefined) {
       term.write(event.data);
@@ -272,12 +282,6 @@ export function usePaneTerminal(
         onErrorCallback(event.errorCode, event.message);
       }
     }
-  }).then((unlisten) => {
-    if (isDisposed) {
-      unlisten();
-    } else {
-      unlistenFn = unlisten;
-    }
   });
 
   function focus() {
@@ -285,6 +289,7 @@ export function usePaneTerminal(
   }
 
   function fit() {
+    if (!container.clientWidth || !container.clientHeight) return;
     try {
       fitAddon.fit();
     } catch (e) {
@@ -303,9 +308,7 @@ export function usePaneTerminal(
     }
     inputDisposable.dispose();
     resizeObserver.disconnect();
-    if (unlistenFn) {
-      unlistenFn();
-    }
+    unlistenFn();
     term.dispose();
   }
 
@@ -314,6 +317,7 @@ export function usePaneTerminal(
     rows,
     focus,
     fit,
+    syncSize,
     dispose,
   };
 }

@@ -9,7 +9,7 @@ pub mod state_storage;
 pub mod workspace;
 
 use pty_manager::PtyManager;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -19,9 +19,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(pty_manager)
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if let Some(manager) = window.try_state::<PtyManager>() {
-                    manager.close_all();
+                    if !manager.is_exit_confirmed() && manager.running_count() > 0 {
+                        api.prevent_close();
+                        let _ = window.emit("app-close-requested", ());
+                    }
                 }
             }
         })
@@ -33,10 +36,17 @@ pub fn run() {
             commands::resize_pane,
             commands::close_pane,
             commands::close_all,
+            commands::exit_application,
             commands::load_app_state,
             commands::save_app_state
         ])
-
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(manager) = app_handle.try_state::<PtyManager>() {
+                    manager.close_all();
+                }
+            }
+        });
 }
